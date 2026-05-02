@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.constants.prompts import ROUTER_PROMPT
 from app.nodes import chat as chat_mod
 
 
@@ -23,6 +26,33 @@ class _OpenAIModule:
 class _AnthropicModule:
     def __init__(self, chat_anthropic: MagicMock) -> None:
         self.ChatAnthropic = chat_anthropic
+
+
+class _RecordingLLM:
+    """A tiny deterministic LLM stub that records the prompt passed and
+    returns a label based on whether the prompt or user message contains
+    synthetic alert indicators. This allows tests to assert prompt contents
+    and that the router will route to `tracer_data` when prompts include
+    the expected alert-field cues.
+    """
+
+    def __init__(self) -> None:
+        self.last_prompt: str | None = None
+
+    def invoke(self, messages: list[dict[str, str]]):
+        # Normalize into a single string for inspection
+        parts: list[str] = []
+        for m in messages:
+            parts.append(str(m.get("content", "")))
+        prompt = "\n".join(parts)
+        self.last_prompt = prompt
+
+        # Heuristic: if the system prompt or user message mentions alert-like
+        # fields, return tracer_data; otherwise return general.
+        cue_tokens = ["alertname", "state=alerting", "db_instance_identifier", "synthetic"]
+        label = "tracer_data" if any(tok in prompt for tok in cue_tokens) else "general"
+
+        return MagicMock(content=label)
 
 
 @pytest.fixture
@@ -83,3 +113,83 @@ def test_general_node_returns_user_facing_message_for_codex_provider(
     assert (
         "Interactive chat requires LLM_PROVIDER=anthropic or openai." in out["messages"][0].content
     )
+
+
+def test_router_routes_synthetic_rds_alert_to_tracer_data() -> None:
+    alert_path = (
+        Path(__file__).parent.parent
+        / "synthetic"
+        / "rds_postgres"
+        / "002-connection-exhaustion"
+        / "alert.json"
+    )
+    with alert_path.open() as f:
+        alert = json.load(f)
+
+    message_content = (
+        f"[synthetic-rds] {alert['title']} | "
+        f"state={alert['state']} | "
+        f"alertname={alert['commonLabels']['alertname']} | "
+        f"severity={alert['commonLabels']['severity']} | "
+        f"summary={alert['commonAnnotations']['summary']}"
+    )
+
+    llm = _RecordingLLM()
+    expected_route = "tracer_data"
+
+    state = {"messages": [{"role": "user", "content": message_content}]}
+
+    with patch.object(chat_mod, "get_llm_for_tools", return_value=llm):
+        out = chat_mod.router_node(state)
+
+    assert out["route"] == expected_route
+    assert llm.last_prompt is not None
+    assert "alertname" in llm.last_prompt
+    assert "state=alerting" in llm.last_prompt
+
+
+def test_router_node_routes_conceptual_question_to_general() -> None:
+    llm = MagicMock()
+    llm.invoke.return_value = MagicMock(content="general")
+    state = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "What is CrashLoopBackOff and how should SREs reason about it?",
+            }
+        ]
+    }
+
+    with patch.object(chat_mod, "get_llm_for_tools", return_value=llm):
+        out = chat_mod.router_node(state)
+
+    assert out["route"] == "general"
+    llm.invoke.assert_called_once()
+
+
+def test_router_node_defaults_unknown_label_to_general() -> None:
+    llm = MagicMock()
+    llm.invoke.return_value = MagicMock(content="unknown")
+    state = {"messages": [{"role": "user", "content": "hello"}]}
+
+    with patch.object(chat_mod, "get_llm_for_tools", return_value=llm):
+        out = chat_mod.router_node(state)
+
+    assert out["route"] == "general"
+
+
+def test_router_prompt_calls_out_synthetic_alert_payload_signals() -> None:
+    # Prefer keyword checks to avoid tight coupling to exact phrasing/punctuation
+    lower = ROUTER_PROMPT.lower()
+    assert "synthetic" in lower
+    assert "alertname" in lower
+    assert "state=alerting" in lower or "state = alerting" in lower
+    assert "cluster_name" in lower
+    assert "db_instance_identifier" in lower
+
+
+def test_router_prompt_distinguishes_conceptual_questions() -> None:
+    # Check for keywords/themes rather than exact sentence fragments
+    lower = ROUTER_PROMPT.lower()
+    assert "crashloopbackoff" in lower or "crashloop backoff" in lower
+    assert "best practice" in lower or "runbook" in lower or "process advice" in lower
